@@ -76,12 +76,7 @@ func (s *Store) ApplyDeltas(ctx context.Context, deltas []Delta) error {
 		return nil
 	}
 	return s.tx(ctx, func(tx *sql.Tx) error {
-		stmt, err := tx.PrepareContext(ctx, `INSERT INTO activity (guild_id, user_id, day, clan_id, messages, voice_minutes, points)
-			VALUES (?, ?, ?, ?, ?, ?, ?)
-			ON CONFLICT (guild_id, user_id, day, clan_id) DO UPDATE SET
-				messages = messages + excluded.messages,
-				voice_minutes = voice_minutes + excluded.voice_minutes,
-				points = points + excluded.points`)
+		stmt, err := tx.PrepareContext(ctx, s.upsertActivity())
 		if err != nil {
 			return err
 		}
@@ -282,16 +277,25 @@ func (s *Store) MemberLeaderboard(ctx context.Context, guildID snowflake.ID, cla
 	var rows *sql.Rows
 	var err error
 	if clanID > 0 {
-		rows, err = s.db.QueryContext(ctx, `SELECT m.user_id, m.clan_id,
-			COALESCE(SUM(a.messages), 0), COALESCE(SUM(a.voice_minutes), 0),
-			COALESCE(SUM(a.points), 0) + COALESCE((SELECT SUM(amount) FROM adjustments j WHERE j.guild_id = m.guild_id AND j.user_id = m.user_id AND j.clan_id = m.clan_id AND j.day >= ?), 0) AS pts
-			FROM members m LEFT JOIN activity a ON a.guild_id = m.guild_id AND a.user_id = m.user_id AND a.clan_id = m.clan_id AND a.day >= ?
-			WHERE m.clan_id = ? GROUP BY m.user_id ORDER BY pts DESC, m.joined_at ASC LIMIT ?`, sinceDay, sinceDay, clanID, limit)
+		rows, err = s.db.QueryContext(ctx, `SELECT m.user_id, m.clan_id, COALESCE(x.msgs, 0), COALESCE(x.voice, 0),
+				COALESCE(x.pts, 0) + COALESCE(j.amt, 0) AS total
+			FROM members m
+			LEFT JOIN (SELECT user_id, SUM(messages) AS msgs, SUM(voice_minutes) AS voice, SUM(points) AS pts
+				FROM activity WHERE guild_id = ? AND clan_id = ? AND day >= ? GROUP BY user_id) x ON x.user_id = m.user_id
+			LEFT JOIN (SELECT user_id, SUM(amount) AS amt
+				FROM adjustments WHERE guild_id = ? AND clan_id = ? AND user_id <> 0 AND day >= ? GROUP BY user_id) j ON j.user_id = m.user_id
+			WHERE m.clan_id = ? ORDER BY total DESC, m.joined_at ASC LIMIT ?`,
+			guildID, clanID, sinceDay, guildID, clanID, sinceDay, clanID, limit)
 	} else {
-		rows, err = s.db.QueryContext(ctx, `SELECT a.user_id, COALESCE((SELECT clan_id FROM members m WHERE m.guild_id = a.guild_id AND m.user_id = a.user_id), 0),
-			SUM(a.messages), SUM(a.voice_minutes),
-			SUM(a.points) + COALESCE((SELECT SUM(amount) FROM adjustments j WHERE j.guild_id = a.guild_id AND j.user_id = a.user_id AND j.day >= ?), 0) AS pts
-			FROM activity a WHERE a.guild_id = ? AND a.day >= ? GROUP BY a.user_id ORDER BY pts DESC LIMIT ?`, sinceDay, guildID, sinceDay, limit)
+		rows, err = s.db.QueryContext(ctx, `SELECT x.user_id, COALESCE(m.clan_id, 0), x.msgs, x.voice,
+				x.pts + COALESCE(j.amt, 0) AS total
+			FROM (SELECT user_id, SUM(messages) AS msgs, SUM(voice_minutes) AS voice, SUM(points) AS pts
+				FROM activity WHERE guild_id = ? AND day >= ? GROUP BY user_id) x
+			LEFT JOIN (SELECT user_id, SUM(amount) AS amt
+				FROM adjustments WHERE guild_id = ? AND user_id <> 0 AND day >= ? GROUP BY user_id) j ON j.user_id = x.user_id
+			LEFT JOIN members m ON m.guild_id = ? AND m.user_id = x.user_id
+			ORDER BY total DESC, x.user_id ASC LIMIT ?`,
+			guildID, sinceDay, guildID, sinceDay, guildID, limit)
 	}
 	if err != nil {
 		return nil, err
@@ -311,11 +315,14 @@ func (s *Store) MemberLeaderboard(ctx context.Context, guildID snowflake.ID, cla
 // UserRankInGuild returns the 1-based position of a user in the server-wide member board.
 func (s *Store) UserRankInGuild(ctx context.Context, guildID, userID snowflake.ID, sinceDay int64) (int, error) {
 	var pos int
-	err := s.db.QueryRowContext(ctx, `WITH totals AS (
-			SELECT user_id, SUM(points) AS pts FROM activity WHERE guild_id = ? AND day >= ? GROUP BY user_id
-		)
-		SELECT COUNT(*) + 1 FROM totals WHERE pts > COALESCE((SELECT pts FROM totals WHERE user_id = ?), 0)`,
-		guildID, sinceDay, userID).Scan(&pos)
+	var mine int
+	if err := s.db.QueryRowContext(ctx, `SELECT COALESCE(SUM(points), 0) FROM activity WHERE guild_id = ? AND user_id = ? AND day >= ?`,
+		guildID, userID, sinceDay).Scan(&mine); err != nil {
+		return 0, err
+	}
+	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) + 1 FROM (
+			SELECT user_id FROM activity WHERE guild_id = ? AND day >= ? GROUP BY user_id HAVING SUM(points) > ?
+		) t`, guildID, sinceDay, mine).Scan(&pos)
 	return pos, err
 }
 
@@ -371,6 +378,6 @@ type Adjustment struct {
 // AddAdjustment records a manual points change for today.
 func (s *Store) AddAdjustment(ctx context.Context, a Adjustment) error {
 	_, err := s.db.ExecContext(ctx, `INSERT INTO adjustments (guild_id, clan_id, user_id, amount, reason, by_id, day, created_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?)`, a.GuildID, a.ClanID, a.UserID, a.Amount, a.Reason, a.ByID, s.Today(), now())
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?)`, a.GuildID, a.ClanID, a.UserID, a.Amount, clip(a.Reason, 500), a.ByID, s.Today(), now())
 	return err
 }

@@ -2,6 +2,7 @@
 
 بوت كلانات لديسكورد مكتوب بـ **Go** على مكتبة [disgo](https://github.com/disgoorg/disgo) `v0.20` (أحدث مكتبة ديسكورد في Go)،
 وكل الواجهات مبنية بـ **Components V2** (Containers / Sections / Text Display / Media Gallery / Separators) بدل الـ Embeds القديمة.
+التخزين في **MySQL / MariaDB**: ولا ملف JSON ولا أي بيانات على دسك الجهاز.
 
 ## ✨ المميزات
 
@@ -31,18 +32,37 @@
    الصلاحيات: Manage Roles, View Channels, Send Messages, Embed Links, Read Message History.
 4. **مهم:** ارفع رتبة البوت فوق رتب الكلانات في إعدادات السيرفر عشان يقدر يعطيها ويشيلها.
 
-### 2) التشغيل المحلي
+### 2) قاعدة البيانات (MySQL)
+كل شي ينحفظ في MySQL (أو MariaDB): الكلانات، الرتب، الأعضاء، التقديمات، التفاعل، والسجل.
+البوت **ما يكتب أي ملف على الجهاز** (ولا JSON ولا قاعدة بيانات محلية).
+
+1. أنشئ قاعدة بيانات فاضية (من لوحة الاستضافة ← Databases، أو بنفسك):
+   ```sql
+   CREATE DATABASE clanbot CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_520_ci;
+   CREATE USER 'clanbot'@'%' IDENTIFIED BY 'كلمة-سر-قوية';
+   GRANT ALL PRIVILEGES ON clanbot.* TO 'clanbot'@'%';
+   ```
+2. حط الرابط في `.env`:
+   ```
+   DATABASE_URL=mysql://clanbot:كلمة-السر@الهوست:3306/clanbot
+   ```
+   - يقبل كمان صيغة `jdbc:mysql://...` اللي تعطيك إياها لوحات الاستضافة، وصيغة `user:pass@tcp(host:3306)/db`.
+   - لو كلمة السر فيها رموز اكتبها مشفرة: `@` → `%40`، `/` → `%2F`، `:` → `%3A`، `#` → `%23`.
+   - للاتصال المشفّر أضف `?tls=true`.
+3. الجداول تنشأ تلقائياً أول تشغيل (والتحديثات الجاية تنطبق تلقائياً).
+
+مجرّب على **MySQL 8.0**. الاستعلامات مكتوبة بصيغة تدعمها MariaDB 10.5+ كمان، بس ما انجربت عليها. النصوص utf8mb4 (عربي + إيموجي).
+
+### 3) التشغيل
 ```bash
 cd clan-bot
-cp .env.example .env      # حط DISCORD_TOKEN و GUILD_IDS
+cp .env.example .env      # حط DISCORD_TOKEN و DATABASE_URL و GUILD_IDS
 go run ./cmd/clanbot
 ```
-يحتاج Go 1.26 أو أحدث. قاعدة البيانات SQLite تنحفظ في `data/clans.db` (بدون CGO وبدون أي سيرفر خارجي).
-
-### 3) أو بالدوكر
+يحتاج Go 1.26 أو أحدث. أو بالدوكر:
 ```bash
 docker build -t clanbot .
-docker run -d --name clanbot --restart unless-stopped --env-file .env -v clanbot-data:/app/data clanbot
+docker run -d --name clanbot --restart unless-stopped --env-file .env clanbot
 ```
 
 ## 🚀 أول خطوات بعد التشغيل
@@ -114,7 +134,7 @@ docker run -d --name clanbot --restart unless-stopped --env-file .env -v clanbot
 clan-bot/
 ├── cmd/clanbot/main.go        التشغيل، الـ intents، الكاش، الإيقاف الآمن
 ├── internal/config/           قراءة .env والمتغيرات
-├── internal/store/            SQLite: الكلانات، الرتب، الأعضاء، التقديمات، الدعوات، التفاعل، السجل
+├── internal/store/            MySQL: الكلانات، الرتب، الأعضاء، التقديمات، الدعوات، التفاعل، السجل
 ├── internal/tracker/          تجميع التفاعل والكتابة الدورية
 └── internal/bot/              أوامر السلاش وواجهات Components V2 وأحداث الديسكورد
     ├── commands.go            تعريف الأوامر
@@ -131,6 +151,10 @@ clan-bot/
 
 ## 🧪 الاختبارات
 ```bash
-go test ./...
+TEST_MYSQL_URL=mysql://root:password@127.0.0.1:3306/ go test ./...
 ```
-تشمل اختبار واجهات Components V2 كلها ضد حدود ديسكورد (40 مكوّن، 4000 حرف، طول الأزرار والقوائم)، وترتيب خيارات الأوامر.
+كل اختبار ينشئ قاعدة MySQL مؤقتة ويحذفها بعده. الاختبارات تشمل: سباق 20 طلب انضمام بنفس اللحظة على آخر مكان بالكلان،
+أسماء عربية وإيموجي، وكل واجهات Components V2 ضد حدود ديسكورد (40 مكوّن، 4000 حرف، طول الأزرار والقوائم).
+بدون `TEST_MYSQL_URL` تشتغل الاختبارات على SQLite مؤقتة بس (للتطوير).
+
+> SQLite مدعومة للتطوير المحلي فقط إذا كتبتها صراحة: `DATABASE_URL=sqlite:data/clans.db` (تنحفظ على دسك الجهاز، والبوت يطلع تحذير).

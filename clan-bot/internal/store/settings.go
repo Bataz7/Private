@@ -85,21 +85,27 @@ func (s *Store) UpdateSettings(ctx context.Context, guildID snowflake.ID, fn fun
 		return st, err
 	}
 	fn(&st)
-	_, err = s.db.ExecContext(ctx, `INSERT INTO settings (guild_id, manager_role_id, log_channel_id, apps_channel_id,
-		lb_channel_id, lb_message_id, msg_points, msg_cooldown, msg_min_length, voice_points, voice_min_users,
-		default_max_members, direct_add, reapply_hours, ignored_channels)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-		ON CONFLICT (guild_id) DO UPDATE SET
-			manager_role_id = excluded.manager_role_id, log_channel_id = excluded.log_channel_id,
-			apps_channel_id = excluded.apps_channel_id, lb_channel_id = excluded.lb_channel_id,
-			lb_message_id = excluded.lb_message_id, msg_points = excluded.msg_points,
-			msg_cooldown = excluded.msg_cooldown, msg_min_length = excluded.msg_min_length,
-			voice_points = excluded.voice_points, voice_min_users = excluded.voice_min_users,
-			default_max_members = excluded.default_max_members, direct_add = excluded.direct_add,
-			reapply_hours = excluded.reapply_hours, ignored_channels = excluded.ignored_channels`,
+	cols := []string{"manager_role_id", "log_channel_id", "apps_channel_id", "lb_channel_id", "lb_message_id",
+		"msg_points", "msg_cooldown", "msg_min_length", "voice_points", "voice_min_users", "default_max_members",
+		"direct_add", "reapply_hours", "ignored_channels"}
+	sets := make([]string, len(cols))
+	for i, c := range cols {
+		if s.dialect == MySQL {
+			sets[i] = c + " = VALUES(" + c + ")"
+		} else {
+			sets[i] = c + " = excluded." + c
+		}
+	}
+	q := `INSERT INTO settings (guild_id, ` + strings.Join(cols, ", ") + `) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+	if s.dialect == MySQL {
+		q += ` ON DUPLICATE KEY UPDATE ` + strings.Join(sets, ", ")
+	} else {
+		q += ` ON CONFLICT (guild_id) DO UPDATE SET ` + strings.Join(sets, ", ")
+	}
+	_, err = s.db.ExecContext(ctx, q,
 		guildID, st.ManagerRoleID, st.LogChannelID, st.AppsChannelID, st.LBChannelID, st.LBMessageID,
 		st.MsgPoints, st.MsgCooldown, st.MsgMinLength, st.VoicePoints, st.VoiceMinUsers, st.DefaultMaxMembers,
-		boolInt(st.DirectAdd), st.ReapplyHours, joinIDs(st.IgnoredChannels))
+		boolInt(st.DirectAdd), st.ReapplyHours, clip(joinIDs(st.IgnoredChannels), 1000))
 	if err != nil {
 		return st, err
 	}

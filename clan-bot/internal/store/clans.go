@@ -117,7 +117,7 @@ func (s *Store) CreateClan(ctx context.Context, in ClanCreate) (Clan, error) {
 
 		res, err := tx.ExecContext(ctx, `INSERT INTO clans (guild_id, name, tag, color, leader_id, role_id, max_members, created_by, created_at)
 			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			in.GuildID, in.Name, in.Tag, in.Color, in.LeaderID, in.RoleID, in.MaxMembers, in.CreatedBy, now())
+			in.GuildID, clip(in.Name, 64), clip(in.Tag, 16), in.Color, in.LeaderID, in.RoleID, in.MaxMembers, in.CreatedBy, now())
 		if err != nil {
 			return err
 		}
@@ -196,7 +196,7 @@ func (s *Store) Clans(ctx context.Context, guildID snowflake.ID) ([]Clan, error)
 
 // SearchClans returns clans whose name or tag contains query (for autocomplete).
 func (s *Store) SearchClans(ctx context.Context, guildID snowflake.ID, query string, onlyRecruiting bool, limit int) ([]Clan, error) {
-	q := `SELECT ` + clanColumns + ` FROM clans WHERE guild_id = ? AND (name LIKE ? ESCAPE '\' OR tag LIKE ? ESCAPE '\')`
+	q := `SELECT ` + clanColumns + ` FROM clans WHERE guild_id = ? AND (name LIKE ? ESCAPE '!' OR tag LIKE ? ESCAPE '!')`
 	if onlyRecruiting {
 		q += ` AND recruiting = 1`
 	}
@@ -219,7 +219,7 @@ func (s *Store) SearchClans(ctx context.Context, guildID snowflake.ID, query str
 }
 
 func escapeLike(s string) string {
-	r := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
+	r := strings.NewReplacer(`!`, `!!`, `%`, `!%`, `_`, `!_`)
 	return r.Replace(s)
 }
 
@@ -269,20 +269,20 @@ func (s *Store) UpdateClan(ctx context.Context, id int64, u ClanUpdate) (Clan, e
 		if n > 0 {
 			return c, ErrNameTaken
 		}
-		add("name", name)
-		add("tag", tag)
+		add("name", clip(name, 64))
+		add("tag", clip(tag, 16))
 	}
 	if u.Description != nil {
-		add("description", *u.Description)
+		add("description", clip(*u.Description, 1000))
 	}
 	if u.Color != nil {
 		add("color", *u.Color)
 	}
 	if u.IconURL != nil {
-		add("icon_url", *u.IconURL)
+		add("icon_url", clip(*u.IconURL, 600))
 	}
 	if u.BannerURL != nil {
-		add("banner_url", *u.BannerURL)
+		add("banner_url", clip(*u.BannerURL, 600))
 	}
 	if u.RoleID != nil {
 		add("role_id", *u.RoleID)
@@ -297,7 +297,14 @@ func (s *Store) UpdateClan(ctx context.Context, id int64, u ClanUpdate) (Clan, e
 		add("max_members", *u.MaxMembers)
 	}
 	if u.Questions != nil {
-		b, _ := json.Marshal(*u.Questions)
+		qs := *u.Questions
+		if len(qs) > MaxQuestions {
+			qs = qs[:MaxQuestions]
+		}
+		for i := range qs {
+			qs[i] = clip(qs[i], 100)
+		}
+		b, _ := json.Marshal(qs)
 		add("questions", string(b))
 	}
 	if len(sets) == 0 {
@@ -334,13 +341,27 @@ func (s *Store) DeleteClan(ctx context.Context, id int64) ([]MemberWithRank, err
 			}
 		}
 		// Keep each user's personal history but take it out of the clan boards.
-		if _, err := tx.ExecContext(ctx, `INSERT INTO activity (guild_id, user_id, day, clan_id, messages, voice_minutes, points)
-			SELECT guild_id, user_id, day, 0, messages, voice_minutes, points FROM activity WHERE guild_id = ? AND clan_id = ?
-			ON CONFLICT (guild_id, user_id, day, clan_id) DO UPDATE SET
-				messages = messages + excluded.messages,
-				voice_minutes = voice_minutes + excluded.voice_minutes,
-				points = points + excluded.points`, c.GuildID, id); err != nil {
+		rows, err := tx.QueryContext(ctx, `SELECT user_id, day, messages, voice_minutes, points FROM activity WHERE guild_id = ? AND clan_id = ?`, c.GuildID, id)
+		if err != nil {
 			return err
+		}
+		var history []Delta
+		for rows.Next() {
+			d := Delta{GuildID: c.GuildID}
+			if err := rows.Scan(&d.UserID, &d.Day, &d.Messages, &d.Voice, &d.Points); err != nil {
+				rows.Close()
+				return err
+			}
+			history = append(history, d)
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		for _, d := range history {
+			if _, err := tx.ExecContext(ctx, s.upsertActivity(), d.GuildID, d.UserID, d.Day, 0, d.Messages, d.Voice, d.Points); err != nil {
+				return err
+			}
 		}
 		if _, err := tx.ExecContext(ctx, `DELETE FROM activity WHERE guild_id = ? AND clan_id = ?`, c.GuildID, id); err != nil {
 			return err
@@ -348,7 +369,7 @@ func (s *Store) DeleteClan(ctx context.Context, id int64) ([]MemberWithRank, err
 		if _, err := tx.ExecContext(ctx, `UPDATE adjustments SET clan_id = 0 WHERE guild_id = ? AND clan_id = ? AND user_id <> 0`, c.GuildID, id); err != nil {
 			return err
 		}
-		_, err := tx.ExecContext(ctx, `DELETE FROM adjustments WHERE guild_id = ? AND clan_id = ? AND user_id = 0`, c.GuildID, id)
+		_, err = tx.ExecContext(ctx, `DELETE FROM adjustments WHERE guild_id = ? AND clan_id = ? AND user_id = 0`, c.GuildID, id)
 		return err
 	})
 	if err != nil {
@@ -403,7 +424,7 @@ type LogEntry struct {
 // AddLog appends a clan history record.
 func (s *Store) AddLog(ctx context.Context, guildID snowflake.ID, clanID int64, actor, target snowflake.ID, action, details string) error {
 	_, err := s.db.ExecContext(ctx, `INSERT INTO clan_log (guild_id, clan_id, actor_id, target_id, action, details, created_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?)`, guildID, clanID, actor, target, action, details, now())
+		VALUES (?, ?, ?, ?, ?, ?, ?)`, guildID, clanID, actor, target, clip(action, 32), clip(details, 1000), now())
 	return err
 }
 

@@ -100,19 +100,25 @@ func (s *Store) MemberCount(ctx context.Context, clanID int64) (int, error) {
 }
 
 // addMemberTx inserts a membership with the entry rank, enforcing one clan per user and the member limit.
-func addMemberTx(ctx context.Context, tx *sql.Tx, guildID snowflake.ID, clanID int64, userID snowflake.ID) (MemberWithRank, error) {
+func (s *Store) addMemberTx(ctx context.Context, tx *sql.Tx, guildID snowflake.ID, clanID int64, userID snowflake.ID) (MemberWithRank, error) {
+	// Lock the clan row first so two concurrent joins cannot both take the last free slot. The reads
+	// below are locking reads too, so on MySQL they see the latest committed rows, not an old snapshot.
+	var max int
+	if err := tx.QueryRowContext(ctx, `SELECT max_members FROM clans WHERE id = ?`+s.forUpdate(), clanID).Scan(&max); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return MemberWithRank{}, ErrNotFound
+		}
+		return MemberWithRank{}, err
+	}
 	var n int
-	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM members WHERE guild_id = ? AND user_id = ?`, guildID, userID).Scan(&n); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM members WHERE guild_id = ? AND user_id = ?`+s.forUpdate(), guildID, userID).Scan(&n); err != nil {
 		return MemberWithRank{}, err
 	}
 	if n > 0 {
 		return MemberWithRank{}, ErrAlreadyInClan
 	}
-	var count, max int
-	if err := tx.QueryRowContext(ctx, `SELECT (SELECT COUNT(*) FROM members WHERE clan_id = c.id), c.max_members FROM clans c WHERE c.id = ?`, clanID).Scan(&count, &max); err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return MemberWithRank{}, ErrNotFound
-		}
+	var count int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM members WHERE clan_id = ?`+s.forUpdate(), clanID).Scan(&count); err != nil {
 		return MemberWithRank{}, err
 	}
 	if max > 0 && count >= max {
@@ -151,7 +157,7 @@ func (s *Store) AddMember(ctx context.Context, guildID snowflake.ID, clanID int6
 	var m MemberWithRank
 	err := s.tx(ctx, func(tx *sql.Tx) error {
 		var err error
-		m, err = addMemberTx(ctx, tx, guildID, clanID, userID)
+		m, err = s.addMemberTx(ctx, tx, guildID, clanID, userID)
 		return err
 	})
 	if err != nil {

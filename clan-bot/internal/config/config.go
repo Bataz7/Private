@@ -19,9 +19,10 @@ type Config struct {
 	SyncCommands bool
 	// MessageContent requests the privileged Message Content intent (minimum length anti-spam rule).
 	MessageContent bool
-	DBPath         string
-	Timezone       string
-	LogLevel       slog.Level
+	// DatabaseURL is the MySQL connection URL (mysql://user:password@host:3306/dbname).
+	DatabaseURL string
+	Timezone    string
+	LogLevel    slog.Level
 }
 
 // Load reads .env (if present, without overriding real env vars) and the environment.
@@ -31,13 +32,16 @@ func Load() (Config, error) {
 		Token:          strings.TrimSpace(os.Getenv("DISCORD_TOKEN")),
 		SyncCommands:   getBool("SYNC_COMMANDS", true),
 		MessageContent: getBool("MESSAGE_CONTENT_INTENT", true),
-		DBPath:         getString("DB_PATH", "data/clans.db"),
+		DatabaseURL:    strings.TrimSpace(os.Getenv("DATABASE_URL")),
 		Timezone:       getString("TIMEZONE", "Asia/Riyadh"),
 		LogLevel:       slog.LevelInfo,
 	}
 	cfg.Token = strings.TrimPrefix(cfg.Token, "Bot ")
 	if cfg.Token == "" {
 		return cfg, errors.New("DISCORD_TOKEN is not set (copy .env.example to .env and fill it)")
+	}
+	if cfg.DatabaseURL == "" {
+		return cfg, errors.New("DATABASE_URL is not set — put your MySQL connection there, e.g. mysql://user:password@host:3306/clanbot")
 	}
 	for _, part := range strings.Split(os.Getenv("GUILD_IDS"), ",") {
 		part = strings.TrimSpace(part)

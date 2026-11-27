@@ -142,7 +142,7 @@ func (s *Store) Rank(ctx context.Context, id int64) (Rank, error) {
 
 // RankByName finds a rank of a clan by name (case-insensitive).
 func (s *Store) RankByName(ctx context.Context, clanID int64, name string) (Rank, error) {
-	return scanRank(s.db.QueryRowContext(ctx, `SELECT `+rankColumns+` FROM ranks WHERE clan_id = ? AND name = ? COLLATE NOCASE`,
+	return scanRank(s.db.QueryRowContext(ctx, `SELECT `+rankColumns+` FROM ranks WHERE clan_id = ? AND name = ?`,
 		clanID, strings.TrimSpace(name)))
 }
 
@@ -182,7 +182,7 @@ func (s *Store) CreateRank(ctx context.Context, rk Rank) (Rank, error) {
 			return ErrRankLevelTaken
 		}
 		res, err := tx.ExecContext(ctx, `INSERT INTO ranks (clan_id, name, emoji, level, role_id, perms, min_points, is_leader)
-			VALUES (?, ?, ?, ?, ?, ?, ?, 0)`, rk.ClanID, rk.Name, rk.Emoji, rk.Level, rk.RoleID, int64(rk.Perms), rk.MinPoints)
+			VALUES (?, ?, ?, ?, ?, ?, ?, 0)`, rk.ClanID, clip(rk.Name, 64), clip(rk.Emoji, 64), rk.Level, rk.RoleID, int64(rk.Perms), rk.MinPoints)
 		if err != nil {
 			return err
 		}
@@ -221,7 +221,7 @@ func (s *Store) UpdateRank(ctx context.Context, rk Rank) (Rank, error) {
 		}
 	}
 	_, err = s.db.ExecContext(ctx, `UPDATE ranks SET name = ?, emoji = ?, level = ?, role_id = ?, perms = ?, min_points = ? WHERE id = ?`,
-		rk.Name, rk.Emoji, rk.Level, rk.RoleID, int64(rk.Perms), rk.MinPoints, rk.ID)
+		clip(rk.Name, 64), clip(rk.Emoji, 64), rk.Level, rk.RoleID, int64(rk.Perms), rk.MinPoints, rk.ID)
 	return rk, err
 }
 
@@ -274,10 +274,9 @@ type RankStat struct {
 
 // RankStats returns members count and points earned in the clan since sinceDay, per rank.
 func (s *Store) RankStats(ctx context.Context, clanID int64, sinceDay int64) (map[int64]RankStat, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT m.rank_id, COUNT(*),
-		COALESCE(SUM((SELECT COALESCE(SUM(a.points), 0) FROM activity a WHERE a.guild_id = m.guild_id AND a.user_id = m.user_id
-			AND a.clan_id = m.clan_id AND a.day >= ?)), 0)
-		FROM members m WHERE m.clan_id = ? GROUP BY m.rank_id`, sinceDay, clanID)
+	rows, err := s.db.QueryContext(ctx, `SELECT m.rank_id, COUNT(DISTINCT m.user_id), COALESCE(SUM(a.points), 0)
+		FROM members m LEFT JOIN activity a ON a.guild_id = m.guild_id AND a.user_id = m.user_id AND a.clan_id = m.clan_id AND a.day >= ?
+		WHERE m.clan_id = ? GROUP BY m.rank_id`, sinceDay, clanID)
 	if err != nil {
 		return nil, err
 	}

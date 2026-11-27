@@ -6,7 +6,6 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
-	"path/filepath"
 	"strings"
 	"sync"
 	"syscall"
@@ -47,16 +46,16 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	if dir := filepath.Dir(cfg.DBPath); dir != "." {
-		if err := os.MkdirAll(dir, 0o755); err != nil {
-			return err
-		}
-	}
-	st, err := store.Open(cfg.DBPath, loc)
+	st, err := store.Open(cfg.DatabaseURL, loc)
 	if err != nil {
 		return err
 	}
 	defer st.Close()
+	if st.Dialect() == store.SQLite {
+		logger.Warn("using SQLite: data is stored in a file on this machine's disk — use a mysql:// DATABASE_URL in production")
+	} else {
+		logger.Info("connected to MySQL")
+	}
 
 	tr := tracker.New(st, logger)
 	tr.CheckLength = cfg.MessageContent

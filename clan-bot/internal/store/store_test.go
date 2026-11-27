@@ -1,26 +1,19 @@
-package store
+package store_test
 
 import (
 	"context"
 	"errors"
-	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/disgoorg/snowflake/v2"
+
+	. "clanbot/internal/store"
+	"clanbot/internal/store/storetest"
 )
 
 const guild snowflake.ID = 1000
-
-func open(t *testing.T) *Store {
-	t.Helper()
-	s, err := Open(filepath.Join(t.TempDir(), "test.db"), time.UTC)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = s.Close() })
-	return s
-}
 
 func must[T any](t *testing.T) func(v T, err error) T {
 	return func(v T, err error) T {
@@ -32,9 +25,11 @@ func must[T any](t *testing.T) func(v T, err error) T {
 	}
 }
 
-func TestClanLifecycle(t *testing.T) {
+func TestClanLifecycle(t *testing.T) { storetest.Each(t, testClanLifecycle) }
+
+func testClanLifecycle(t *testing.T, b storetest.Backend) {
 	ctx := context.Background()
-	s := open(t)
+	s := storetest.Open(t, b, time.UTC)
 
 	clan := must[Clan](t)(s.CreateClan(ctx, ClanCreate{GuildID: guild, Name: "Wolves", Tag: "WLF", LeaderID: 1, MaxMembers: 3}))
 	if clan.LeaderID != 1 {
@@ -178,31 +173,42 @@ func TestClanLifecycle(t *testing.T) {
 }
 
 func TestSettingsRoundTrip(t *testing.T) {
-	ctx := context.Background()
-	s := open(t)
-	st := must[Settings](t)(s.Settings(ctx, guild))
-	if st.MsgCooldown != 15 {
-		t.Fatalf("defaults %+v", st)
-	}
-	_, err := s.UpdateSettings(ctx, guild, func(st *Settings) {
-		st.IgnoredChannels = []snowflake.ID{5, 6}
-		st.DirectAdd = true
+	storetest.Each(t, func(t *testing.T, b storetest.Backend) {
+		ctx := context.Background()
+		url := b.NewURL(t)
+		s, err := Open(url, time.UTC)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s.Close()
+		st := must[Settings](t)(s.Settings(ctx, guild))
+		if st.MsgCooldown != 15 {
+			t.Fatalf("defaults %+v", st)
+		}
+		for i := 0; i < 2; i++ { // insert, then update the same row
+			if _, err := s.UpdateSettings(ctx, guild, func(st *Settings) {
+				st.IgnoredChannels = []snowflake.ID{5, 6}
+				st.DirectAdd = true
+				st.MsgPoints = 3 + i
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		fresh, err := Open(url, time.UTC) // no cache
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer fresh.Close()
+		st = must[Settings](t)(fresh.Settings(ctx, guild))
+		if !st.DirectAdd || !st.IsIgnored(6) || st.IsIgnored(7) || st.MsgPoints != 4 {
+			t.Fatalf("round trip %+v", st)
+		}
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	s.mu.Lock()
-	delete(s.settings, guild)
-	s.mu.Unlock()
-	st = must[Settings](t)(s.Settings(ctx, guild))
-	if !st.DirectAdd || !st.IsIgnored(6) || st.IsIgnored(7) {
-		t.Fatalf("round trip %+v", st)
-	}
 }
 
 func TestDayBuckets(t *testing.T) {
 	loc, _ := time.LoadLocation("Asia/Riyadh")
-	s := &Store{loc: loc}
+	s := storetest.Open(t, storetest.Backends()[0], loc)
 	// 22:30 UTC is 01:30 next day in Riyadh
 	a := time.Date(2026, 1, 1, 20, 0, 0, 0, time.UTC)
 	b := time.Date(2026, 1, 1, 22, 30, 0, 0, time.UTC)
@@ -212,4 +218,73 @@ func TestDayBuckets(t *testing.T) {
 	if got := s.DayTime(s.Day(b)); got.Day() != 2 {
 		t.Fatalf("DayTime = %v", got)
 	}
+}
+
+func TestConcurrentJoinsRespectLimit(t *testing.T) {
+	storetest.Each(t, func(t *testing.T, b storetest.Backend) {
+		ctx := context.Background()
+		s := storetest.Open(t, b, time.UTC)
+		clan := must[Clan](t)(s.CreateClan(ctx, ClanCreate{GuildID: guild, Name: "Race", Tag: "RC", LeaderID: 1, MaxMembers: 5}))
+		const joiners = 20
+		errs := make(chan error, joiners)
+		for i := 0; i < joiners; i++ {
+			go func(u int) {
+				_, err := s.AddMember(ctx, guild, clan.ID, snowflake.ID(100+u))
+				errs <- err
+			}(i)
+		}
+		ok, full := 0, 0
+		for i := 0; i < joiners; i++ {
+			err := <-errs
+			switch {
+			case err == nil:
+				ok++
+			case errors.Is(err, ErrClanFull):
+				full++
+			default:
+				t.Errorf("unexpected error: %v", err)
+			}
+		}
+		count := must[int](t)(s.MemberCount(ctx, clan.ID))
+		if ok != 4 || count != 5 {
+			t.Fatalf("joined=%d full=%d count=%d (want 4 joins, 5 members)", ok, full, count)
+		}
+	})
+}
+
+func TestUnicodeNamesAndSearch(t *testing.T) {
+	storetest.Each(t, func(t *testing.T, b storetest.Backend) {
+		ctx := context.Background()
+		s := storetest.Open(t, b, time.UTC)
+		names := []struct{ name, tag string }{{"الذيب 🐺", "ذيب"}, {"الأسد 🦁", "أسد"}, {"100%_Pro!", "PRO"}}
+		for i, n := range names {
+			if _, err := s.CreateClan(ctx, ClanCreate{GuildID: guild, Name: n.name, Tag: n.tag, LeaderID: snowflake.ID(10 + i)}); err != nil {
+				t.Fatalf("create %q: %v", n.name, err)
+			}
+		}
+		c := must[Clan](t)(s.ClanByName(ctx, guild, "الذيب 🐺"))
+		if c.Tag != "ذيب" {
+			t.Fatalf("lookup by arabic+emoji name got %+v", c)
+		}
+		if _, err := s.CreateClan(ctx, ClanCreate{GuildID: guild, Name: "100%_pro!", Tag: "X1", LeaderID: 50}); !errors.Is(err, ErrNameTaken) {
+			t.Fatalf("names must be case-insensitive, got %v", err)
+		}
+		if got := must[[]Clan](t)(s.SearchClans(ctx, guild, "%", false, 25)); len(got) != 1 || got[0].Tag != "PRO" {
+			t.Fatalf("search '%%' must be literal, got %d results", len(got))
+		}
+		if got := must[[]Clan](t)(s.SearchClans(ctx, guild, "_", false, 25)); len(got) != 1 {
+			t.Fatalf("search '_' must be literal, got %d results", len(got))
+		}
+		if got := must[[]Clan](t)(s.SearchClans(ctx, guild, "ال", false, 25)); len(got) != 2 {
+			t.Fatalf("arabic search got %d results", len(got))
+		}
+		desc := strings.Repeat("و", 5000) // longer than the column: must be clipped, not rejected
+		if _, err := s.UpdateClan(ctx, c.ID, ClanUpdate{Description: &desc}); err != nil {
+			t.Fatalf("long description: %v", err)
+		}
+		r := must[Rank](t)(s.LowestRank(ctx, c.ID))
+		if got := must[Rank](t)(s.RankByName(ctx, c.ID, r.Name)); got.ID != r.ID {
+			t.Fatalf("rank by name failed")
+		}
+	})
 }

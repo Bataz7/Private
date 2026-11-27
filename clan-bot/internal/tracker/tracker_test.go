@@ -4,20 +4,18 @@ import (
 	"context"
 	"io"
 	"log/slog"
-	"path/filepath"
 	"testing"
 	"time"
 
 	"clanbot/internal/store"
+	"clanbot/internal/store/storetest"
 )
 
-func TestCooldownAndFlush(t *testing.T) {
+func TestCooldownAndFlush(t *testing.T) { storetest.Each(t, testCooldownAndFlush) }
+
+func testCooldownAndFlush(t *testing.T, b storetest.Backend) {
 	ctx := context.Background()
-	s, err := store.Open(filepath.Join(t.TempDir(), "t.db"), time.UTC)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer s.Close()
+	s := storetest.Open(t, b, time.UTC)
 	clan, err := s.CreateClan(ctx, store.ClanCreate{GuildID: 1, Name: "A", Tag: "A", LeaderID: 7, MaxMembers: 10})
 	if err != nil {
 		t.Fatal(err)

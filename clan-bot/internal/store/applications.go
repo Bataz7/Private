@@ -139,7 +139,7 @@ func (s *Store) PendingApplications(ctx context.Context, clanID int64) ([]Applic
 // RejectApplication marks a pending application as rejected (or cancelled by the applicant).
 func (s *Store) RejectApplication(ctx context.Context, id int64, reviewer snowflake.ID, reason string, status string) (Application, error) {
 	res, err := s.db.ExecContext(ctx, `UPDATE applications SET status = ?, reviewer_id = ?, reason = ?, reviewed_at = ? WHERE id = ? AND status = 'pending'`,
-		status, reviewer, reason, now(), id)
+		status, reviewer, clip(reason, 500), now(), id)
 	if err != nil {
 		return Application{}, err
 	}
@@ -170,7 +170,7 @@ func (s *Store) AcceptApplication(ctx context.Context, id int64, reviewer snowfl
 		if n, _ := res.RowsAffected(); n == 0 {
 			return ErrAlreadyHandled
 		}
-		m, err = addMemberTx(ctx, tx, a.GuildID, a.ClanID, a.UserID)
+		m, err = s.addMemberTx(ctx, tx, a.GuildID, a.ClanID, a.UserID)
 		return err
 	})
 	if err != nil {
@@ -266,7 +266,7 @@ func (s *Store) AcceptInvite(ctx context.Context, id int64) (Invite, MemberWithR
 		if n, _ := res.RowsAffected(); n == 0 {
 			return ErrAlreadyHandled
 		}
-		m, err = addMemberTx(ctx, tx, inv.GuildID, inv.ClanID, inv.UserID)
+		m, err = s.addMemberTx(ctx, tx, inv.GuildID, inv.ClanID, inv.UserID)
 		return err
 	})
 	if err != nil {

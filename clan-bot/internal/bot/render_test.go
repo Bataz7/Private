@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -17,6 +16,7 @@ import (
 	"github.com/disgoorg/snowflake/v2"
 
 	"clanbot/internal/store"
+	"clanbot/internal/store/storetest"
 	"clanbot/internal/tracker"
 )
 
@@ -149,22 +149,20 @@ func checkModal(t *testing.T, name string, m discord.ModalCreate) {
 	}
 }
 
-func testBot(t *testing.T) (*Bot, *store.Store) {
+func testBot(t *testing.T, be storetest.Backend) (*Bot, *store.Store) {
 	t.Helper()
-	s, err := store.Open(filepath.Join(t.TempDir(), "r.db"), time.UTC)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = s.Close() })
+	s := storetest.Open(t, be, time.UTC)
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	b := New(s, tracker.New(s, log), log)
 	b.Client = &disgobot.Client{Caches: cache.New(cache.WithCaches(cache.FlagMembers, cache.FlagGuilds, cache.FlagRoles))}
 	return b, s
 }
 
-func TestRenderAllViews(t *testing.T) {
+func TestRenderAllViews(t *testing.T) { storetest.Each(t, testRenderAllViews) }
+
+func testRenderAllViews(t *testing.T, be storetest.Backend) {
 	ctx := context.Background()
-	b, s := testBot(t)
+	b, s := testBot(t, be)
 
 	// a busy server: 30 clans, the first one full of members with activity
 	var clans []store.Clan
