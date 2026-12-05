@@ -4,3 +4,6 @@ data/
 *.db-wal
 *.db-shm
 /clanbot
+
+# the downloadable bundle of this bot is committed on purpose (root .gitignore ignores *.zip)
+!clan-bot.zip
